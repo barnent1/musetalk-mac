@@ -23,6 +23,7 @@ import glob
 import os
 import shutil
 import subprocess
+import threading
 import sys
 import tempfile
 import time
@@ -69,6 +70,10 @@ from musetalk.utils.utils import datagen, get_video_fps, load_all_model  # noqa:
 # ─── globals populated at startup ─────────────────────────────────────────
 state: dict = {}
 avatar_cache: dict[str, dict] = {}
+# Serializes all GPU-bound lipsync requests. Two concurrent streams on the
+# same Apple GPU thrash (measured: ~14fps single → ~2-3fps concurrent).
+# Queueing makes each stream finish fast; overall better than both stalling.
+gpu_lock = threading.Lock()
 
 
 def _pick_device() -> torch.device:
@@ -603,6 +608,11 @@ def stream_lipsync_frames(avatar: dict, audio_bytes: bytes, batch_size: int = 16
     well under a second even when the full utterance takes several seconds.
     """
     tmp = tempfile.mkdtemp(prefix="mt_stream_")
+    _lock_acquired = gpu_lock.acquire(timeout=60)
+    if not _lock_acquired:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise HTTPException(status_code=503, detail="GPU busy, retry")
+    _lock_wait = time.time()
     try:
         wav = os.path.join(tmp, "in.wav")
         with open(wav, "wb") as f:
@@ -627,9 +637,12 @@ def stream_lipsync_frames(avatar: dict, audio_bytes: bytes, batch_size: int = 16
             fps=fps, audio_padding_length_left=2, audio_padding_length_right=2,
         )
         total_frames = len(whisper_chunks)
+        _stream_start = time.time()
+        print(f"[stream] start: fps={fps} total_frames={total_frames} audio_s={total_frames/fps:.2f}", flush=True)
 
         # 9-byte header: 1 pad byte + float32 fps + uint32 totalFrames (big-endian)
         yield b"\x00" + struct.pack(">f", fps) + struct.pack(">I", total_frames)
+        print(f"[stream] header sent at {(time.time()-_stream_start)*1000:.0f}ms", flush=True)
 
         coord_cycle = avatar["coord_list_cycle"]
         frame_cycle = avatar["frame_list_cycle"]
@@ -699,6 +712,10 @@ def stream_lipsync_frames(avatar: dict, audio_bytes: bytes, batch_size: int = 16
                 jpeg_bytes = jpeg.tobytes()
                 yield struct.pack(">I", len(jpeg_bytes)) + jpeg_bytes
                 frame_idx += 1
+                if frame_idx == 1:
+                    print(f"[stream] first frame at {(time.time()-_stream_start)*1000:.0f}ms ({len(jpeg_bytes)/1024:.0f} KB)", flush=True)
+                elif frame_idx % 20 == 0:
+                    print(f"[stream] frame {frame_idx}/{total_frames} at {(time.time()-_stream_start)*1000:.0f}ms", flush=True)
 
         try:
             with torch.no_grad():
@@ -723,9 +740,11 @@ def stream_lipsync_frames(avatar: dict, audio_bytes: bytes, batch_size: int = 16
                 # Drain the tail
                 while pending and frame_idx < total_frames:
                     yield from drain_one()
+            print(f"[stream] done: {frame_idx} frames in {(time.time()-_stream_start)*1000:.0f}ms", flush=True)
         finally:
             vae_exec.shutdown(wait=True)
     finally:
+        gpu_lock.release()
         shutil.rmtree(tmp, ignore_errors=True)
 
 
@@ -755,6 +774,47 @@ class StreamReq(BaseModel):
 @app.get("/health")
 def health():
     return {"ok": True, "device": str(state.get("device")), "avatars": list(avatar_cache)}
+
+
+def _prime_inference(avatar: dict, batch_size: int = 16) -> dict:
+    """Run one throwaway UNet forward + VAE decode at the real batch shape so
+    Metal shaders and CoreML kernels are compiled/cached before any real
+    request arrives. Without this, the first /lipsync_stream eats the JIT
+    cost mid-stream (observed: 8-second tail stall on a 32-frame clip)."""
+    t = {}
+    device = state["device"]
+    pe = state["pe"]
+    unet = state["unet"]
+    vae = state["vae"]
+    weight_dtype = state["weight_dtype"]
+    timesteps = state["timesteps"]
+    coreml_vae = state.get("coreml_vae")
+    coreml_batch = state.get("coreml_batch", 16)
+
+    _s = time.time()
+    latent_cycle = avatar["input_latent_list_cycle"]
+    # Build a batch of the real latent shape.
+    lat = latent_cycle[0]
+    latent_batch = torch.cat([lat] * batch_size, dim=0).to(device=device, dtype=unet.model.dtype)
+    # Whisper feature shape: (B, 50, 384) matches pe input.
+    fake_whisper = torch.zeros(batch_size, 50, 384, device=device, dtype=weight_dtype)
+    with torch.no_grad():
+        audio_feat = pe(fake_whisper)
+        pred = unet.model(latent_batch, timesteps, encoder_hidden_states=audio_feat).sample
+        if device.type == "mps":
+            torch.mps.synchronize()
+    t["unet_ms"] = int((time.time() - _s) * 1000)
+
+    _s = time.time()
+    pred_np = pred.detach().to(dtype=torch.float32).cpu().numpy()
+    if coreml_vae is not None:
+        coreml_vae.predict({"latents": pred_np})
+    else:
+        vae.decode_latents(pred.detach().to(device))
+        if device.type == "mps":
+            torch.mps.synchronize()
+    t["vae_ms"] = int((time.time() - _s) * 1000)
+    return t
 
 
 @app.post("/warmup")
@@ -870,11 +930,12 @@ def lipsync_stream(req: StreamReq):
     audio = base64.b64decode(req.audio_b64)
     avatar = avatar_cache[req.avatar_key]
 
-    # Default to 12fps: Mac sustains ~22fps production, so a 12fps output
-    # leaves ~80% headroom — the client buffer never drains even across slow
-    # batches. 15fps was borderline (~46% headroom) and caused mid-playback
-    # stalls on occasional variance.
-    stream_fps = float(os.environ.get("MUSETALK_STREAM_FPS", "12"))
+    # Use the avatar's native fps (trained MuseTalk sampling rate). Forcing a
+    # lower render_fps re-samples whisper features off-distribution and wrecks
+    # lipsync accuracy — mouth shapes no longer match phonemes. Env override
+    # remains available for experiments.
+    env_fps = os.environ.get("MUSETALK_STREAM_FPS")
+    stream_fps = float(env_fps) if env_fps else None  # None → use avatar["fps"]
 
     def _gen():
         for chunk in stream_lipsync_frames(avatar, audio, render_fps=stream_fps):
